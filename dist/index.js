@@ -6,7 +6,11 @@ var __getOwnPropNames = Object.getOwnPropertyNames;
 var __getProtoOf = Object.getPrototypeOf;
 var __hasOwnProp = Object.prototype.hasOwnProperty;
 var __commonJS = (cb, mod) => function __require() {
-  return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
+  try {
+    return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
+  } catch (e) {
+    throw mod = 0, e;
+  }
 };
 var __export = (target, all) => {
   for (var name in all)
@@ -2058,6 +2062,7 @@ var require_dispatcher_base = __commonJS({
       }
       get webSocketOptions() {
         return {
+          maxFragments: this[kWebSocketOptions].maxFragments ?? 131072,
           maxPayloadSize: this[kWebSocketOptions].maxPayloadSize ?? 128 * 1024 * 1024
         };
       }
@@ -5712,6 +5717,9 @@ var require_client_h1 = __commonJS({
     var FastBuffer = Buffer[Symbol.species];
     var addListener = util.addListener;
     var removeAllListeners = util.removeAllListeners;
+    var kIdleSocketValidation = /* @__PURE__ */ Symbol("kIdleSocketValidation");
+    var kIdleSocketValidationTimeout = /* @__PURE__ */ Symbol("kIdleSocketValidationTimeout");
+    var kSocketUsed = /* @__PURE__ */ Symbol("kSocketUsed");
     var extractBody;
     async function lazyllhttp() {
       const llhttpWasmData = process.env.JEST_WORKER_ID ? require_llhttp_wasm() : void 0;
@@ -5942,6 +5950,10 @@ var require_client_h1 = __commonJS({
         if (socket.destroyed) {
           return -1;
         }
+        if (client[kRunning] === 0) {
+          util.destroy(socket, new SocketError("bad response", util.getSocketInfo(socket)));
+          return -1;
+        }
         const request = client[kQueue][client[kRunningIdx]];
         if (!request) {
           return -1;
@@ -6019,6 +6031,10 @@ var require_client_h1 = __commonJS({
       onHeadersComplete(statusCode, upgrade, shouldKeepAlive) {
         const { client, socket, headers, statusText } = this;
         if (socket.destroyed) {
+          return -1;
+        }
+        if (client[kRunning] === 0) {
+          util.destroy(socket, new SocketError("bad response", util.getSocketInfo(socket)));
           return -1;
         }
         const request = client[kQueue][client[kRunningIdx]];
@@ -6146,6 +6162,7 @@ var require_client_h1 = __commonJS({
         }
         request.onComplete(headers);
         client[kQueue][client[kRunningIdx]++] = null;
+        socket[kSocketUsed] = true;
         if (socket[kWriting]) {
           assert(client[kRunning] === 0);
           util.destroy(socket, new InformationalError("reset"));
@@ -6189,6 +6206,9 @@ var require_client_h1 = __commonJS({
       socket[kWriting] = false;
       socket[kReset] = false;
       socket[kBlocking] = false;
+      socket[kIdleSocketValidation] = 0;
+      socket[kIdleSocketValidationTimeout] = null;
+      socket[kSocketUsed] = false;
       socket[kParser] = new Parser(client, socket, llhttpInstance);
       addListener(socket, "error", function(err) {
         assert(err.code !== "ERR_TLS_CERT_ALTNAME_INVALID");
@@ -6224,6 +6244,7 @@ var require_client_h1 = __commonJS({
       addListener(socket, "close", function() {
         const client2 = this[kClient];
         const parser = this[kParser];
+        clearIdleSocketValidation(this);
         if (parser) {
           if (!this[kError] && parser.statusCode && !parser.shouldKeepAlive) {
             this[kError] = parser.finish() || this[kError];
@@ -6275,7 +6296,7 @@ var require_client_h1 = __commonJS({
           return socket.destroyed;
         },
         busy(request) {
-          if (socket[kWriting] || socket[kReset] || socket[kBlocking]) {
+          if (socket[kWriting] || socket[kReset] || socket[kBlocking] || socket[kIdleSocketValidation] === 1) {
             return true;
           }
           if (request) {
@@ -6293,6 +6314,24 @@ var require_client_h1 = __commonJS({
         }
       };
     }
+    function clearIdleSocketValidation(socket) {
+      if (socket[kIdleSocketValidationTimeout]) {
+        clearTimeout(socket[kIdleSocketValidationTimeout]);
+        socket[kIdleSocketValidationTimeout] = null;
+      }
+      socket[kIdleSocketValidation] = 0;
+    }
+    function scheduleIdleSocketValidation(client, socket) {
+      socket[kIdleSocketValidation] = 1;
+      socket[kIdleSocketValidationTimeout] = setTimeout(() => {
+        socket[kIdleSocketValidationTimeout] = null;
+        socket[kIdleSocketValidation] = 2;
+        if (client[kSocket] === socket && !socket.destroyed) {
+          client[kResume]();
+        }
+      }, 0);
+      socket[kIdleSocketValidationTimeout].unref?.();
+    }
     function resumeH1(client) {
       const socket = client[kSocket];
       if (socket && !socket.destroyed) {
@@ -6304,6 +6343,29 @@ var require_client_h1 = __commonJS({
         } else if (socket[kNoRef] && socket.ref) {
           socket.ref();
           socket[kNoRef] = false;
+        }
+        if (client[kRunning] === 0 && client[kPending] > 0 && socket[kSocketUsed]) {
+          if (socket[kIdleSocketValidation] === 0) {
+            scheduleIdleSocketValidation(client, socket);
+            socket[kParser].readMore();
+            if (socket.destroyed) {
+              return;
+            }
+            return;
+          }
+          if (socket[kIdleSocketValidation] === 1) {
+            socket[kParser].readMore();
+            if (socket.destroyed) {
+              return;
+            }
+            return;
+          }
+        }
+        if (client[kRunning] === 0) {
+          socket[kParser].readMore();
+          if (socket.destroyed) {
+            return;
+          }
         }
         if (client[kSize] === 0) {
           if (socket[kParser].timeoutType !== TIMEOUT_KEEP_ALIVE) {
@@ -6357,6 +6419,7 @@ var require_client_h1 = __commonJS({
         process.emitWarning(new RequestContentLengthMismatchError());
       }
       const socket = client[kSocket];
+      clearIdleSocketValidation(socket);
       const abort = (err) => {
         if (request.aborted || request.completed) {
           return;
@@ -16141,18 +16204,14 @@ var require_parse = __commonJS({
       } else if (attributeNameLowercase === "httponly") {
         cookieAttributeList.httpOnly = true;
       } else if (attributeNameLowercase === "samesite") {
-        let enforcement = "Default";
         const attributeValueLowercase = attributeValue.toLowerCase();
-        if (attributeValueLowercase.includes("none")) {
-          enforcement = "None";
+        if (attributeValueLowercase === "none") {
+          cookieAttributeList.sameSite = "None";
+        } else if (attributeValueLowercase === "strict") {
+          cookieAttributeList.sameSite = "Strict";
+        } else if (attributeValueLowercase === "lax") {
+          cookieAttributeList.sameSite = "Lax";
         }
-        if (attributeValueLowercase.includes("strict")) {
-          enforcement = "Strict";
-        }
-        if (attributeValueLowercase.includes("lax")) {
-          enforcement = "Lax";
-        }
-        cookieAttributeList.sameSite = enforcement;
       } else {
         cookieAttributeList.unparsed ??= [];
         cookieAttributeList.unparsed.push(`${attributeName}=${attributeValue}`);
@@ -17174,6 +17233,10 @@ var require_receiver = __commonJS({
     var { closeWebSocketConnection } = require_connection();
     var { PerMessageDeflate } = require_permessage_deflate();
     var { MessageSizeExceededError } = require_errors();
+    function failWebsocketConnectionWithCode(ws, code, reason) {
+      closeWebSocketConnection(ws, code, reason, Buffer.byteLength(reason));
+      failWebsocketConnection(ws, reason);
+    }
     var ByteParser = class extends Writable {
       #buffers = [];
       #fragmentsBytes = 0;
@@ -17185,16 +17248,19 @@ var require_receiver = __commonJS({
       /** @type {Map<string, PerMessageDeflate>} */
       #extensions;
       /** @type {number} */
+      #maxFragments;
+      /** @type {number} */
       #maxPayloadSize;
       /**
        * @param {import('./websocket').WebSocket} ws
        * @param {Map<string, string>|null} extensions
-       * @param {{ maxPayloadSize?: number }} [options]
+       * @param {{ maxFragments?: number, maxPayloadSize?: number }} [options]
        */
       constructor(ws, extensions, options = {}) {
         super();
         this.ws = ws;
         this.#extensions = extensions == null ? /* @__PURE__ */ new Map() : extensions;
+        this.#maxFragments = options.maxFragments ?? 0;
         this.#maxPayloadSize = options.maxPayloadSize ?? 0;
         if (this.#extensions.has("permessage-deflate")) {
           this.#extensions.set("permessage-deflate", new PerMessageDeflate(extensions, options));
@@ -17211,8 +17277,8 @@ var require_receiver = __commonJS({
         this.run(callback);
       }
       #validatePayloadLength() {
-        if (this.#maxPayloadSize > 0 && !isControlFrame(this.#info.opcode) && this.#info.payloadLength > this.#maxPayloadSize) {
-          failWebsocketConnection(this.ws, "Payload size exceeds maximum allowed size");
+        if (this.#maxPayloadSize > 0 && !isControlFrame(this.#info.opcode) && this.#info.payloadLength + this.#fragmentsBytes > this.#maxPayloadSize) {
+          failWebsocketConnectionWithCode(this.ws, 1009, "Payload size exceeds maximum allowed size");
           return false;
         }
         return true;
@@ -17328,9 +17394,11 @@ var require_receiver = __commonJS({
               this.#state = parserStates.INFO;
             } else {
               if (!this.#info.compressed) {
-                this.writeFragments(body);
+                if (!this.writeFragments(body)) {
+                  return;
+                }
                 if (this.#maxPayloadSize > 0 && this.#fragmentsBytes > this.#maxPayloadSize) {
-                  failWebsocketConnection(this.ws, new MessageSizeExceededError().message);
+                  failWebsocketConnectionWithCode(this.ws, 1009, new MessageSizeExceededError().message);
                   return;
                 }
                 if (!this.#info.fragmented && this.#info.fin) {
@@ -17343,12 +17411,15 @@ var require_receiver = __commonJS({
                   this.#info.fin,
                   (error2, data) => {
                     if (error2) {
-                      failWebsocketConnection(this.ws, error2.message);
+                      const code = error2 instanceof MessageSizeExceededError ? 1009 : 1007;
+                      failWebsocketConnectionWithCode(this.ws, code, error2.message);
                       return;
                     }
-                    this.writeFragments(data);
+                    if (!this.writeFragments(data)) {
+                      return;
+                    }
                     if (this.#maxPayloadSize > 0 && this.#fragmentsBytes > this.#maxPayloadSize) {
-                      failWebsocketConnection(this.ws, new MessageSizeExceededError().message);
+                      failWebsocketConnectionWithCode(this.ws, 1009, new MessageSizeExceededError().message);
                       return;
                     }
                     if (!this.#info.fin) {
@@ -17406,8 +17477,13 @@ var require_receiver = __commonJS({
         return buffer;
       }
       writeFragments(fragment) {
+        if (this.#maxFragments > 0 && this.#fragments.length === this.#maxFragments) {
+          failWebsocketConnectionWithCode(this.ws, 1008, "Too many message fragments");
+          return false;
+        }
         this.#fragmentsBytes += fragment.length;
         this.#fragments.push(fragment);
+        return true;
       }
       consumeFragments() {
         const fragments = this.#fragments;
@@ -17857,8 +17933,11 @@ var require_websocket = __commonJS({
        */
       #onConnectionEstablished(response, parsedExtensions) {
         this[kResponse] = response;
-        const maxPayloadSize = this[kController]?.dispatcher?.webSocketOptions?.maxPayloadSize;
+        const webSocketOptions = this[kController]?.dispatcher?.webSocketOptions;
+        const maxFragments = webSocketOptions?.maxFragments;
+        const maxPayloadSize = webSocketOptions?.maxPayloadSize;
         const parser = new ByteParser(this, parsedExtensions, {
+          maxFragments,
           maxPayloadSize
         });
         parser.on("drain", onParserDrain);
@@ -18854,6 +18933,18 @@ var require_semver = __commonJS({
     var { safeRe: re, t } = require_re();
     var parseOptions = require_parse_options();
     var { compareIdentifiers } = require_identifiers();
+    var isPrereleaseIdentifier = (prerelease, identifier) => {
+      const identifiers = identifier.split(".");
+      if (identifiers.length > prerelease.length) {
+        return false;
+      }
+      for (let i = 0; i < identifiers.length; i++) {
+        if (compareIdentifiers(prerelease[i], identifiers[i]) !== 0) {
+          return false;
+        }
+      }
+      return true;
+    };
     var SemVer = class _SemVer {
       constructor(version, options) {
         options = parseOptions(options);
@@ -19100,8 +19191,9 @@ var require_semver = __commonJS({
               if (identifierBase === false) {
                 prerelease = [identifier];
               }
-              if (compareIdentifiers(this.prerelease[0], identifier) === 0) {
-                if (isNaN(this.prerelease[1])) {
+              if (isPrereleaseIdentifier(this.prerelease, identifier)) {
+                const prereleaseBase = this.prerelease[identifier.split(".").length];
+                if (isNaN(prereleaseBase)) {
                   this.prerelease = prerelease;
                 }
               } else {
@@ -19771,20 +19863,22 @@ var require_range = __commonJS({
       return comp;
     };
     var isX = (id) => !id || id.toLowerCase() === "x" || id === "*";
+    var invalidXRangeOrder = (M, m, p) => isX(M) && !isX(m) || isX(m) && p && !isX(p);
     var replaceTildes = (comp, options) => {
       return comp.trim().split(/\s+/).map((c) => replaceTilde(c, options)).join(" ");
     };
     var replaceTilde = (comp, options) => {
       const r = options.loose ? re[t.TILDELOOSE] : re[t.TILDE];
+      const z = options.includePrerelease ? "-0" : "";
       return comp.replace(r, (_, M, m, p, pr) => {
         debug2("tilde", comp, _, M, m, p, pr);
         let ret;
         if (isX(M)) {
           ret = "";
         } else if (isX(m)) {
-          ret = `>=${M}.0.0 <${+M + 1}.0.0-0`;
+          ret = `>=${M}.0.0${z} <${+M + 1}.0.0-0`;
         } else if (isX(p)) {
-          ret = `>=${M}.${m}.0 <${M}.${+m + 1}.0-0`;
+          ret = `>=${M}.${m}.0${z} <${M}.${+m + 1}.0-0`;
         } else if (pr) {
           debug2("replaceTilde pr", pr);
           ret = `>=${M}.${m}.${p}-${pr} <${M}.${+m + 1}.0-0`;
@@ -19830,9 +19924,9 @@ var require_range = __commonJS({
           debug2("no pr");
           if (M === "0") {
             if (m === "0") {
-              ret = `>=${M}.${m}.${p}${z} <${M}.${m}.${+p + 1}-0`;
+              ret = `>=${M}.${m}.${p} <${M}.${m}.${+p + 1}-0`;
             } else {
-              ret = `>=${M}.${m}.${p}${z} <${M}.${+m + 1}.0-0`;
+              ret = `>=${M}.${m}.${p} <${M}.${+m + 1}.0-0`;
             }
           } else {
             ret = `>=${M}.${m}.${p} <${+M + 1}.0.0-0`;
@@ -19851,6 +19945,9 @@ var require_range = __commonJS({
       const r = options.loose ? re[t.XRANGELOOSE] : re[t.XRANGE];
       return comp.replace(r, (ret, gtlt, M, m, p, pr) => {
         debug2("xRange", comp, ret, gtlt, M, m, p, pr);
+        if (invalidXRangeOrder(M, m, p)) {
+          return comp;
+        }
         const xM = isX(M);
         const xm = xM || isX(m);
         const xp = xm || isX(p);
@@ -22930,6 +23027,7 @@ function getIDToken(aud) {
 // src/commit-mode.ts
 var import_node_child_process = require("node:child_process");
 var import_promises = require("node:fs/promises");
+var import_node_os = require("node:os");
 var path7 = __toESM(require("node:path"));
 var posixPath2 = __toESM(require("node:path/posix"));
 var import_node_util = require("node:util");
@@ -23403,6 +23501,7 @@ function fail3(reason) {
 
 // src/commit-mode.ts
 var execFileAsync = (0, import_node_util.promisify)(import_node_child_process.execFile);
+var COMMAND_OUTPUT_MAX_BUFFER = 16 * 1024 * 1024;
 async function executeCommitMode(options) {
   const cwd = options.cwd ?? process.cwd();
   const env = options.env ?? process.env;
@@ -23415,6 +23514,10 @@ async function executeCommitMode(options) {
   const allowed = validateCommitMutationAllowed(options.config, context.value);
   if (!allowed.ok) {
     return noOp([], allowed.reason);
+  }
+  const signingConfig = validateCommitSigningConfig(options.config);
+  if (!signingConfig.ok) {
+    return signingConfig;
   }
   const clean = await requireCleanWorkingTree(runner, cwd);
   if (!clean.ok) {
@@ -23511,16 +23614,18 @@ async function executeCommitMode(options) {
       }
     };
   }
-  await git(runner, cwd, [
-    "-c",
-    "user.name=dependabot-npm-force-overrides",
-    "-c",
-    "user.email=dependabot-npm-force-overrides@users.noreply.github.com",
-    "commit",
-    "-m",
-    "Apply npm overrides for Dependabot transitive updates"
-  ]);
-  await pushCommit(runner, cwd, options.config, context.value, env);
+  const signingKey = await prepareCommitSigning(options.config, runner, cwd);
+  if (!signingKey.ok) {
+    return signingKey;
+  }
+  try {
+    await git(runner, cwd, createCommitArgs(options.config, signingKey.value?.publicKeyPath));
+    await pushCommit(runner, cwd, options.config, context.value, env);
+  } finally {
+    if (signingKey.value !== void 0) {
+      await (0, import_promises.rm)(signingKey.value.cleanupDirectory, { recursive: true, force: true });
+    }
+  }
   return {
     ok: true,
     value: {
@@ -23541,7 +23646,7 @@ async function runNpmPackageLockOnly(packageRootPath, runner = defaultCommandRun
 function createNpmLockfileEnv(baseEnv) {
   const env = {};
   for (const [name, value] of Object.entries(baseEnv)) {
-    if (value === void 0 || isGitHubPushTokenEnv(name)) {
+    if (value === void 0 || isSensitiveSubprocessEnv(name)) {
       continue;
     }
     env[name] = value;
@@ -23572,6 +23677,73 @@ function expectedPackageFiles(packageRoots) {
     joinRepoPath(packageRoot, "package.json"),
     joinRepoPath(packageRoot, "package-lock.json")
   ]);
+}
+function validateCommitSigningConfig(config) {
+  if (config.signCommit && config.sshSigningKey.trim() === "") {
+    return fail4(
+      "sign-commit is true, but ssh-signing-key is empty. Pass a private SSH signing key, usually from the DEPENDABOT_OVERRIDES_SSH_SIGNING_KEY Dependabot secret."
+    );
+  }
+  return {
+    ok: true,
+    value: void 0
+  };
+}
+async function prepareCommitSigning(config, runner, cwd) {
+  if (!config.signCommit) {
+    return {
+      ok: true,
+      value: void 0
+    };
+  }
+  const directory = await (0, import_promises.mkdtemp)(path7.join((0, import_node_os.tmpdir)(), "dependabot-npm-force-overrides-signing-"));
+  const privateKeyPath = path7.join(directory, "signing_key");
+  const publicKeyPath = path7.join(directory, "signing_key.pub");
+  try {
+    await (0, import_promises.writeFile)(privateKeyPath, ensureTrailingNewline(config.sshSigningKey), {
+      encoding: "utf8",
+      mode: 384
+    });
+    await (0, import_promises.chmod)(privateKeyPath, 384);
+    const publicKey = await runner.execFile("ssh-keygen", ["-y", "-f", privateKeyPath], { cwd });
+    await (0, import_promises.writeFile)(publicKeyPath, ensureTrailingNewline(publicKey.stdout), {
+      encoding: "utf8",
+      mode: 384
+    });
+    return {
+      ok: true,
+      value: {
+        publicKeyPath,
+        cleanupDirectory: directory
+      }
+    };
+  } catch (error2) {
+    await (0, import_promises.rm)(directory, { recursive: true, force: true });
+    const message = error2 instanceof Error ? error2.message : String(error2);
+    return fail4(`Failed to configure SSH commit signing: ${message}`);
+  }
+}
+function createCommitArgs(config, sshSigningPublicKeyPath) {
+  const args = [
+    "-c",
+    `user.name=${config.commitUserName}`,
+    "-c",
+    `user.email=${config.commitUserEmail}`
+  ];
+  if (config.signCommit) {
+    if (sshSigningPublicKeyPath !== void 0) {
+      args.push("-c", "gpg.format=ssh", "-c", `user.signingkey=${sshSigningPublicKeyPath}`);
+    }
+    args.push("commit", "-S");
+  } else {
+    args.push("commit");
+  }
+  args.push("-m", "Apply npm overrides for Dependabot transitive updates");
+  return args;
+}
+function ensureTrailingNewline(value) {
+  return value.endsWith("\n") ? value : `${value}
+`;
 }
 async function readPullRequestContext(env) {
   const eventPath = env.GITHUB_EVENT_PATH;
@@ -23669,7 +23841,8 @@ var defaultCommandRunner = {
     const result = await execFileAsync(command, [...args], {
       cwd: options.cwd,
       env: options.env,
-      shell: false
+      shell: false,
+      maxBuffer: COMMAND_OUTPUT_MAX_BUFFER
     });
     return {
       stdout: result.stdout,
@@ -23683,8 +23856,8 @@ function joinRepoPath(packageRoot, filename) {
 function splitLines(value) {
   return value.split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== "");
 }
-function isGitHubPushTokenEnv(name) {
-  return name === "GITHUB_TOKEN" || name === "GH_TOKEN" || name === "INPUT_GITHUB-TOKEN" || name === "INPUT_GITHUB_TOKEN";
+function isSensitiveSubprocessEnv(name) {
+  return name === "GITHUB_TOKEN" || name === "GH_TOKEN" || name === "INPUT_GITHUB-TOKEN" || name === "INPUT_GITHUB_TOKEN" || name === "INPUT_SSH-SIGNING-KEY" || name === "INPUT_SSH_SIGNING_KEY";
 }
 function isPullRequestEvent(value) {
   return typeof value === "object" && value !== null && "pull_request" in value && typeof value.pull_request === "object" && value.pull_request !== null;
@@ -23713,7 +23886,11 @@ function createDefaultConfig() {
   return {
     githubToken: "",
     dryRun: false,
-    packageRoots: []
+    packageRoots: [],
+    commitUserName: "dependabot-npm-force-overrides",
+    commitUserEmail: "dependabot-npm-force-overrides@users.noreply.github.com",
+    signCommit: false,
+    sshSigningKey: ""
   };
 }
 function parseActionConfig(inputs) {
@@ -23721,11 +23898,17 @@ function parseActionConfig(inputs) {
   const githubTokenInput = readOptionalInput(inputs, "github-token");
   const githubToken = githubTokenInput === "" ? process.env.GITHUB_TOKEN ?? "" : githubTokenInput;
   const skipLabel = readOptionalInput(inputs, "skip-label");
+  const commitUserName = readOptionalInput(inputs, "commit-user-name");
+  const commitUserEmail = readOptionalInput(inputs, "commit-user-email");
   return {
     githubToken,
     dryRun: readBooleanInput(inputs, "dry-run", defaults.dryRun),
     packageRoots: parseListInput(readOptionalInput(inputs, "package-roots")) ?? [],
-    ...skipLabel === "" ? {} : { skipLabel }
+    ...skipLabel === "" ? {} : { skipLabel },
+    commitUserName: commitUserName === "" ? defaults.commitUserName : commitUserName,
+    commitUserEmail: commitUserEmail === "" ? defaults.commitUserEmail : commitUserEmail,
+    signCommit: readBooleanInput(inputs, "sign-commit", defaults.signCommit),
+    sshSigningKey: readOptionalInput(inputs, "ssh-signing-key")
   };
 }
 function readOptionalInput(inputs, name) {
@@ -23755,6 +23938,9 @@ async function run() {
   );
   if (config.skipLabel !== void 0) {
     info(`Skip label: ${config.skipLabel}`);
+  }
+  if (config.sshSigningKey !== "") {
+    setSecret(config.sshSigningKey);
   }
   setOutput("changed", "false");
   setOutput("committed", "false");

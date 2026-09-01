@@ -5,7 +5,9 @@ import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
+  COMMAND_OUTPUT_MAX_BUFFER,
   createNpmLockfileEnv,
+  defaultCommandRunner,
   executeCommitMode,
   expectedPackageFiles,
   runNpmPackageLockOnly,
@@ -83,6 +85,26 @@ describe('expectedPackageFiles', () => {
 });
 
 describe('runNpmPackageLockOnly', () => {
+  it('supports command output larger than Node’s default execFile buffer', async () => {
+    const result = await defaultCommandRunner.execFile(
+      process.execPath,
+      ['-e', 'process.stdout.write("x".repeat(2 * 1024 * 1024))'],
+      { cwd: process.cwd() },
+    );
+
+    expect(result.stdout).toHaveLength(2 * 1024 * 1024);
+  });
+
+  it('rejects command output beyond the configured safety limit', async () => {
+    await expect(
+      defaultCommandRunner.execFile(
+        process.execPath,
+        ['-e', `process.stdout.write("x".repeat(${String(COMMAND_OUTPUT_MAX_BUFFER + 1)}))`],
+        { cwd: process.cwd() },
+      ),
+    ).rejects.toThrow('stdout maxBuffer length exceeded');
+  });
+
   it('passes the safe npm lockfile-only command and script suppression environment', async () => {
     const calls: { command: string; args: readonly string[]; env?: NodeJS.ProcessEnv }[] = [];
     const runner: CommandRunner = {
@@ -106,12 +128,14 @@ describe('runNpmPackageLockOnly', () => {
     expect(calls[0]?.env?.npm_config_ignore_scripts).toBe('true');
   });
 
-  it('does not pass the GitHub push token to npm subprocesses', () => {
+  it('does not pass push or signing secrets to npm subprocesses', () => {
     const env = createNpmLockfileEnv({
       GITHUB_TOKEN: 'github-token',
       GH_TOKEN: 'gh-token',
       'INPUT_GITHUB-TOKEN': 'input-token',
       INPUT_GITHUB_TOKEN: 'normalized-input-token',
+      'INPUT_SSH-SIGNING-KEY': 'signing-key-input',
+      INPUT_SSH_SIGNING_KEY: 'normalized-signing-key-input',
       NODE_AUTH_TOKEN: 'registry-token',
       PATH: '/usr/bin',
     });
@@ -120,6 +144,8 @@ describe('runNpmPackageLockOnly', () => {
     expect(env.GH_TOKEN).toBeUndefined();
     expect(env['INPUT_GITHUB-TOKEN']).toBeUndefined();
     expect(env.INPUT_GITHUB_TOKEN).toBeUndefined();
+    expect(env['INPUT_SSH-SIGNING-KEY']).toBeUndefined();
+    expect(env.INPUT_SSH_SIGNING_KEY).toBeUndefined();
     expect(env.NODE_AUTH_TOKEN).toBe('registry-token');
     expect(env.PATH).toBe('/usr/bin');
     expect(env.npm_config_ignore_scripts).toBe('true');
@@ -272,9 +298,105 @@ describe('executeCommitMode', () => {
     expect(lockfileRefreshed).toBe(true);
     expect(commands).toContain('git add package.json package-lock.json');
     expect(commands).toContain(
+      'git -c user.name=dependabot-npm-force-overrides -c user.email=dependabot-npm-force-overrides@users.noreply.github.com commit -m Apply npm overrides for Dependabot transitive updates',
+    );
+    expect(commands).toContain(
       'git remote set-url origin https://x-access-token:token-value@github.com/lreading/test-dependabot-npm-force-overrides.git',
     );
     expect(commands).toContain('git push origin HEAD:dependabot/npm_and_yarn/semver-7.8.1');
+  });
+
+  it('uses configured signed commit options', async () => {
+    const project = await createTempDirectory();
+    const eventPath = path.join(project, 'event.json');
+
+    await writeFile(
+      eventPath,
+      JSON.stringify({
+        pull_request: {
+          user: { login: 'dependabot[bot]' },
+          head: { ref: 'dependabot/npm_and_yarn/semver-7.8.1' },
+          labels: [],
+        },
+      }),
+      'utf8',
+    );
+    await writeFile(
+      path.join(project, 'package.json'),
+      JSON.stringify({ name: 'fixture', version: '1.0.0' }, null, 2),
+      'utf8',
+    );
+    await writeFile(path.join(project, 'package-lock.json'), lockfile('7.8.1'), 'utf8');
+
+    const runner = createRootRunner(lockfile('7.5.1'));
+    const result = await executeCommitMode({
+      config: {
+        ...createDefaultConfig(),
+        commitUserName: 'dependabot-overrides[bot]',
+        commitUserEmail: 'dependabot-overrides[bot]@users.noreply.github.com',
+        signCommit: true,
+        sshSigningKey: 'private-key-value',
+      },
+      cwd: project,
+      env: {
+        GITHUB_ACTOR: 'dependabot[bot]',
+        GITHUB_EVENT_PATH: eventPath,
+      },
+      runner,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(runner.commands).toContain('ssh-keygen -y -f <temp-signing-key>');
+    expect(
+      runner.commands.some((command) =>
+        /^git -c user\.name=dependabot-overrides\[bot\] -c user\.email=dependabot-overrides\[bot\]@users\.noreply\.github\.com -c gpg\.format=ssh -c user\.signingkey=.*signing_key\.pub commit -S -m Apply npm overrides for Dependabot transitive updates$/.test(
+          command,
+        ),
+      ),
+    ).toBe(true);
+  });
+
+  it('fails clearly when signed commits are requested without a signing key', async () => {
+    const project = await createTempDirectory();
+    const eventPath = path.join(project, 'event.json');
+
+    await writeFile(
+      eventPath,
+      JSON.stringify({
+        pull_request: {
+          user: { login: 'dependabot[bot]' },
+          head: { ref: 'dependabot/npm_and_yarn/semver-7.8.1' },
+          labels: [],
+        },
+      }),
+      'utf8',
+    );
+    await writeFile(
+      path.join(project, 'package.json'),
+      JSON.stringify({ name: 'fixture', version: '1.0.0' }, null, 2),
+      'utf8',
+    );
+    await writeFile(path.join(project, 'package-lock.json'), lockfile('7.8.1'), 'utf8');
+
+    const runner = createRootRunner(lockfile('7.5.1'));
+    const result = await executeCommitMode({
+      config: {
+        ...createDefaultConfig(),
+        signCommit: true,
+      },
+      cwd: project,
+      env: {
+        GITHUB_ACTOR: 'dependabot[bot]',
+        GITHUB_EVENT_PATH: eventPath,
+      },
+      runner,
+    });
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toContain('sign-commit is true, but ssh-signing-key is empty');
+    }
+    expect(runner.commands.some((command) => command.includes(' commit '))).toBe(false);
   });
 
   it('handles a nested package root without touching root package files', async () => {
@@ -331,6 +453,75 @@ async function createTempDirectory(): Promise<string> {
   const directory = await mkdtemp(path.join(tmpdir(), 'dnfo-'));
   tempDirectories.push(directory);
   return directory;
+}
+
+function createRootRunner(beforeLockfile: string): CommandRunner & { readonly commands: string[] } {
+  const commands: string[] = [];
+  let packageJsonChanged = false;
+
+  return {
+    commands,
+    execFile(command, args) {
+      commands.push(formatCommand(command, args));
+
+      if (command === 'npm') {
+        return Promise.resolve({ stdout: '', stderr: '' });
+      }
+
+      if (command === 'ssh-keygen') {
+        return Promise.resolve({ stdout: 'ssh-ed25519 public-key-value\n', stderr: '' });
+      }
+
+      if (command !== 'git') {
+        throw new Error(`Unexpected command: ${command}`);
+      }
+
+      if (args.join(' ') === 'status --porcelain') {
+        return Promise.resolve({ stdout: '', stderr: '' });
+      }
+
+      if (args.join(' ') === 'rev-parse HEAD^') {
+        return Promise.resolve({ stdout: 'base\n', stderr: '' });
+      }
+
+      if (args.join(' ') === 'diff --name-only base..HEAD') {
+        return Promise.resolve({ stdout: 'package-lock.json\n', stderr: '' });
+      }
+
+      if (args.join(' ') === 'show base:package-lock.json') {
+        return Promise.resolve({ stdout: beforeLockfile, stderr: '' });
+      }
+
+      if (args.join(' ') === 'diff --name-only') {
+        packageJsonChanged = true;
+        return Promise.resolve({ stdout: 'package.json\n', stderr: '' });
+      }
+
+      if (args.join(' ') === 'diff --cached --name-only') {
+        return Promise.resolve({
+          stdout: packageJsonChanged ? 'package.json\n' : '',
+          stderr: '',
+        });
+      }
+
+      if (args[0] === 'add' || args.includes('commit') || args[0] === 'push') {
+        return Promise.resolve({ stdout: '', stderr: '' });
+      }
+
+      throw new Error(`Unexpected git args: ${args.join(' ')}`);
+    },
+  };
+}
+
+function formatCommand(command: string, args: readonly string[]): string {
+  if (command === 'ssh-keygen') {
+    return [
+      command,
+      ...args.map((arg) => (arg.endsWith('/signing_key') ? '<temp-signing-key>' : arg)),
+    ].join(' ');
+  }
+
+  return [command, ...args].join(' ');
 }
 
 function createNestedRunner(
